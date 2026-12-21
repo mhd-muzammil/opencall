@@ -220,6 +220,10 @@ import { AcerCallsPasteModal } from "../features/brandCalls/AcerCallsPasteModal"
 import { AcerCallsManager } from "../features/brandCalls/AcerCallsManager";
 import { ClosedCallsBrandTabs } from "../features/acerClosedCalls/ClosedCallsBrandTabs";
 import {
+  RenderwaysTicketsGate,
+  RenderwaysTicketTab,
+} from "../features/renderwaysTickets/RenderwaysTicketsGate";
+import {
   ACER_RECORD_COLUMNS,
   reportForBrand,
   rowBrand,
@@ -5807,6 +5811,12 @@ export default function DashboardPage() {
                   </div>
 
                   {workspaceView === "records" && (
+                    <RenderwaysTicketsGate
+                      show={isSuperAdmin}
+                      token={session.token}
+                      brandCounts={brandRowCounts}
+                      onBrand={switchRecordsBrand}
+                    >
                     <div className="recordsArea" ref={recordsAreaRef}>
                       <div className="brandTabsRow">
                         <div className="brandTabs" role="tablist" aria-label="Brand">
@@ -5823,6 +5833,7 @@ export default function DashboardPage() {
                               <span className="brandTabCount">{formatNumber(brandRowCounts[brand])}</span>
                             </button>
                           ))}
+                          <RenderwaysTicketTab />
                         </div>
                         {recordsBrand === "ACER" ? (
                           <div className="brandTabsActions">
@@ -6185,6 +6196,7 @@ export default function DashboardPage() {
                       </>
                       ) : null}
                     </div>
+                    </RenderwaysTicketsGate>
                   )}
                 </section>
               ) : null}

@@ -19,10 +19,11 @@ import { VirtualTbody } from "../components/VirtualTbody";
 import {
   LayoutGrid, FolderCheck, LineChart, Activity, Timer, Layers, Map as MapIcon, Zap, TrendingUp,
   Table, Wrench, FileText, Users, UserPlus, ShieldCheck, Tag, Upload, ScrollText,
-  RefreshCw, LogOut, MapPin, Truck, Cctv, FileSpreadsheet,
+  RefreshCw, LogOut, MapPin, Truck, Cctv, FileSpreadsheet, UserSearch,
 } from "lucide-react";
 import LiveTrackingSection from "../features/dashboard/components/LiveTrackingSection";
 import ReportsPage from "../features/reports/ReportsPage";
+import { CustomerCheckStatusPage } from "../features/customerCheck/CustomerCheckStatusPage";
 import { canSeeDeliveryChallans } from "../lib/deliveryChallanAccess";
 import { useColumnFilters } from "../lib/useColumnFilters";
 import { findFinalSessionForDay } from "../lib/dayReportSession";
@@ -283,6 +284,7 @@ const WORKSPACE_VIEWS = [
   "warranty",
   "customer-emails",
   "renewal-pipeline",
+  "customer-check-status",
   "vendor-dashboard",
   "live-tracking",
   "camera-monitoring",
@@ -4835,6 +4837,7 @@ export default function DashboardPage() {
             canSeeSection("productivity") ||
             (!isSpecialAccess && canSeeSection("warranty")) ||
             (!isSpecialAccess && canSeeSection("renewal-pipeline")) ||
+            (!isSpecialAccess && canSeeSection("customer-check-status")) ||
             (session.user.role === "SUPER_ADMIN" && !isSpecialAccess) ||
             (isSpecialAccess && (canSeeSection("parts-catalog") || canSeeSection("quotations") || canSeeSection("delivery-challans")))) && (
             <div className="sidebarSection">Data & Operations</div>
@@ -5006,6 +5009,22 @@ export default function DashboardPage() {
               >
                 <span className="sidebarIcon">
                   <RefreshCw size={18} strokeWidth={2} /> <span className="sidebarText">Renewal Pipeline</span>
+                </span>
+              </button>
+            )}
+
+          {/* Customer Check Status — look a call up and see its full status. Read only; the
+              API limits a REGION_ADMIN to their own regions. */}
+          {(session.user.role === "SUPER_ADMIN" ||
+            session.user.role === "REGION_ADMIN") &&
+            canSeeSection("customer-check-status") && (
+              <button
+                type="button"
+                className={`sidebarItem ${workspaceView === "customer-check-status" ? "active" : ""}`}
+                onClick={() => setWorkspaceView("customer-check-status")}
+              >
+                <span className="sidebarIcon">
+                  <UserSearch size={18} strokeWidth={2} /> <span className="sidebarText">Customer Check Status</span>
                 </span>
               </button>
             )}
@@ -5313,6 +5332,12 @@ export default function DashboardPage() {
                 </section>
               ) : null}
 
+              {workspaceView === "customer-check-status" ? (
+                <section className="panel reportPanel" style={{ minWidth: 0 }}>
+                  <CustomerCheckStatusPage token={session.token} seesAllRegions={isSuperAdmin} />
+                </section>
+              ) : null}
+
               {/* The board reads Payroll, not the daily call report, so it sits
                   outside the report gate below — a failed or unselected report
                   must not take live tracking down with it. */}
@@ -5341,6 +5366,7 @@ export default function DashboardPage() {
               {report &&
               workspaceView !== "warranty" &&
               workspaceView !== "renewal-pipeline" &&
+              workspaceView !== "customer-check-status" &&
               workspaceView !== "customer-emails" &&
               workspaceView !== "parts-catalog" &&
               workspaceView !== "quotations" &&

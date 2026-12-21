@@ -6,7 +6,7 @@ import type {
   RuntimeHealthResponse,
 } from "../lib/apiClient";
 
-export type WorkspaceView = "overview" | "closed-calls" | "records" | "record-format" | "parts-catalog" | "quotations" | "delivery-challans" | "rtpl" | "rtpl-dashboard" | "pivot" | "flex" | "productivity" | "live-tracking" | "camera-monitoring" | "tn-view-status" | "sla-tat" | "flex-eod-bod" | "admin-engineers" | "admin-rtpl-statuses" | "warranty" | "customer-emails" | "renewal-pipeline" | "vendor-dashboard" | "reports";
+export type WorkspaceView = "overview" | "closed-calls" | "records" | "record-format" | "parts-catalog" | "quotations" | "delivery-challans" | "rtpl" | "rtpl-dashboard" | "pivot" | "flex" | "productivity" | "live-tracking" | "camera-monitoring" | "tn-view-status" | "sla-tat" | "flex-eod-bod" | "admin-engineers" | "admin-rtpl-statuses" | "warranty" | "customer-emails" | "renewal-pipeline" | "customer-check-status" | "vendor-dashboard" | "reports";
 
 export const HEADER_COMPACT_STORAGE_KEY = "opencall.headerCompact";
 
@@ -160,6 +160,8 @@ export function AppHeader({
         return "Customer Emails";
       case "renewal-pipeline":
         return "Renewal Pipeline";
+      case "customer-check-status":
+        return "Customer Check Status";
       default:
         return "Operational Overview";
     }
@@ -209,6 +211,8 @@ export function AppHeader({
         return "Data & Operations / Customer Emails";
       case "renewal-pipeline":
         return "Data & Operations / Renewal Pipeline";
+      case "customer-check-status":
+        return "Data & Operations / Customer Check Status";
       default:
         return "Dashboards / Overview";
     }

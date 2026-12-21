@@ -218,6 +218,7 @@ import { getLatestCompletedReportSession } from "../lib/reportHistorySelection";
 import { applyStatusBuckets } from "../lib/statusBucketsClient";
 import { AcerCallsPasteModal } from "../features/brandCalls/AcerCallsPasteModal";
 import { AcerCallsManager } from "../features/brandCalls/AcerCallsManager";
+import { ClosedCallsBrandTabs } from "../features/acerClosedCalls/ClosedCallsBrandTabs";
 import {
   ACER_RECORD_COLUMNS,
   reportForBrand,
@@ -5741,35 +5742,49 @@ export default function DashboardPage() {
                     )}
 
                     {workspaceView === "closed-calls" && (
-                      <ClosedCallsDashboardView
-                        overallClosedCount={overallClosedCount}
-                        closedRegionBreakdown={closedRegionBreakdown}
-                        closedRows={closedRows}
-                        selectedRegion={selectedRegion}
-                        setSelectedRegion={setSelectedRegion}
-                        openRecordsWithFilter={openRecordsWithFilter}
-                        onOpenCaseDetail={(row) => setCaseDetailRow(row)}
-                        closureImportToken={
+                      <ClosedCallsBrandTabs
+                        token={session.token}
+                        showAcer={
                           !isSpecialAccess &&
                           (session.user.role === "SUPER_ADMIN" ||
                             session.user.role === "REGION_ADMIN")
-                            ? session.token
-                            : null
                         }
-                        onClosureDatesImported={() => void handleRefreshWorkspace()}
-                        feedbackToken={
-                          // Regular admins, or a special-access credential with edit
-                          // permission, may capture customer feedback.
-                          !isSpecialAccess ||
-                          specialAccess?.permissionLevel === "edit"
-                            ? session.token
-                            : null
-                        }
-                        // Read-only token for the closure-import / raw-data counts shown
-                        // on the region cards. Every principal that can see this view
-                        // can see those numbers.
-                        summaryToken={session.token}
-                      />
+                        hpCount={closedInPeriodCount}
+                        hpRegions={closedRegionBreakdown.map((region) => region.aspCode)}
+                        selectedRegion={selectedRegion}
+                        setSelectedRegion={setSelectedRegion}
+                        reloadOn={report}
+                      >
+                        <ClosedCallsDashboardView
+                          overallClosedCount={overallClosedCount}
+                          closedRegionBreakdown={closedRegionBreakdown}
+                          closedRows={closedRows}
+                          selectedRegion={selectedRegion}
+                          setSelectedRegion={setSelectedRegion}
+                          openRecordsWithFilter={openRecordsWithFilter}
+                          onOpenCaseDetail={(row) => setCaseDetailRow(row)}
+                          closureImportToken={
+                            !isSpecialAccess &&
+                            (session.user.role === "SUPER_ADMIN" ||
+                              session.user.role === "REGION_ADMIN")
+                              ? session.token
+                              : null
+                          }
+                          onClosureDatesImported={() => void handleRefreshWorkspace()}
+                          feedbackToken={
+                            // Regular admins, or a special-access credential with edit
+                            // permission, may capture customer feedback.
+                            !isSpecialAccess ||
+                            specialAccess?.permissionLevel === "edit"
+                              ? session.token
+                              : null
+                          }
+                          // Read-only token for the closure-import / raw-data counts shown
+                          // on the region cards. Every principal that can see this view
+                          // can see those numbers.
+                          summaryToken={session.token}
+                        />
+                      </ClosedCallsBrandTabs>
                     )}
 
                     {showDayOverDayComparison && workspaceView === "overview" && (

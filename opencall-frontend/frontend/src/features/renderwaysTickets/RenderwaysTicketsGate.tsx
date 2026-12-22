@@ -2,6 +2,7 @@ import { createContext, useContext, useState, type ReactNode } from "react";
 import type { RenderwaysTicketsQuery } from "../../lib/renderwaysTicketsApiClient";
 import type { RecordsBrand } from "../brandCalls/brandRecords";
 import { formatNumber } from "../dashboard/utils";
+import { WiproTab } from "../wiproCalls/WiproTab";
 import { RenderwaysTicketsView } from "./RenderwaysTicketsView";
 import { useRenderwaysTickets } from "./useRenderwaysTickets";
 
@@ -57,6 +58,7 @@ function Gate({ token, brandCounts, onBrand, children }: Readonly<GateProps>) {
                 />
               ))}
               <Tab label="Renderways Ticket" count={count} isActive />
+              <WiproTab onOpen={() => setIsOpen(false)} />
             </div>
           </div>
           <RenderwaysTicketsView token={token} tickets={tickets} query={query} setQuery={setQuery} />

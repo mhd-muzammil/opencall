@@ -223,6 +223,8 @@ import {
   RenderwaysTicketsGate,
   RenderwaysTicketTab,
 } from "../features/renderwaysTickets/RenderwaysTicketsGate";
+import { WiproCallsGate } from "../features/wiproCalls/WiproCallsGate";
+import { WiproCallsProvider, WiproTab } from "../features/wiproCalls/WiproTab";
 import {
   ACER_RECORD_COLUMNS,
   reportForBrand,
@@ -5811,11 +5813,18 @@ export default function DashboardPage() {
                   </div>
 
                   {workspaceView === "records" && (
+                    <WiproCallsProvider show={isSuperAdmin} token={session.token}>
                     <RenderwaysTicketsGate
                       show={isSuperAdmin}
                       token={session.token}
                       brandCounts={brandRowCounts}
                       onBrand={switchRecordsBrand}
+                    >
+                    <WiproCallsGate
+                      brandCounts={brandRowCounts}
+                      onBrand={switchRecordsBrand}
+                      engineers={engineersList}
+                      statusGroups={rtplStatusGroups}
                     >
                     <div className="recordsArea" ref={recordsAreaRef}>
                       <div className="brandTabsRow">
@@ -5834,6 +5843,7 @@ export default function DashboardPage() {
                             </button>
                           ))}
                           <RenderwaysTicketTab />
+                          <WiproTab />
                         </div>
                         {recordsBrand === "ACER" ? (
                           <div className="brandTabsActions">
@@ -6196,7 +6206,9 @@ export default function DashboardPage() {
                       </>
                       ) : null}
                     </div>
+                    </WiproCallsGate>
                     </RenderwaysTicketsGate>
+                    </WiproCallsProvider>
                   )}
                 </section>
               ) : null}

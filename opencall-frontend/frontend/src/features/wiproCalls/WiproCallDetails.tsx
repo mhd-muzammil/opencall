@@ -1,4 +1,4 @@
-import { useEffect, useState, type CSSProperties, type ReactNode } from "react";
+import { useEffect, useState, type CSSProperties } from "react";
 import { RTPLStatusDropdown, type StatusGroup } from "../../components/RTPLStatusDropdown";
 import type { DropdownEngineer } from "../../lib/api/types";
 import {
@@ -9,6 +9,7 @@ import {
 } from "../../lib/wiproCallsApiClient";
 import { formatMoment } from "../customerCheck/customerCheckFormat";
 import { kindName } from "./wiproCalls";
+import { WiproMessageText } from "./WiproMessageText";
 
 /** `.closedCalls` only for its buttons: it is a page of its own, with a surface and margins. */
 const PLAIN: CSSProperties = {
@@ -267,7 +268,7 @@ export function WiproCallDetails({
                   <span className="adminTag neutral">{kindName(message.kind)}</span>
                 )}
                 {message.isDeleted && <span className="adminTag bad">Deleted in WhatsApp</span>}
-                <Words>{message.text || "—"}</Words>
+                <WiproMessageText text={message.text} ticketId={call.ticketId} />
               </div>
             ))}
           </div>
@@ -276,8 +277,3 @@ export function WiproCallDetails({
     </div>
   );
 }
-
-/** Text as it was typed, line breaks included. */
-const Words = ({ children }: Readonly<{ children: ReactNode }>) => (
-  <p style={{ margin: "4px 0 0", whiteSpace: "pre-wrap", overflowWrap: "anywhere" }}>{children}</p>
-);

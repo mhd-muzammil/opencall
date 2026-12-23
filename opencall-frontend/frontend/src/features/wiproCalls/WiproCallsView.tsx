@@ -75,12 +75,15 @@ export function WiproCallsView({
 
   if (isCallOpen) {
     const row = list?.calls.find((call) => call.id === callId);
+    // A call somebody worked on is kept when no message names it any more, and then the list
+    // gives it no last message.
+    const last: WiproMessage | null = row?.lastMessage ?? null;
     return (
       <WiproCallDetails
         token={token}
         callId={callId}
         // Loaded again when the list behind it shows that something changed.
-        version={row ? `${row.messageCount} ${row.lastMessage.id} ${row.lastMessage.text}` : ""}
+        version={row ? `${row.messageCount} ${last?.id ?? ""} ${last?.text ?? ""}` : ""}
         engineers={engineers}
         statusGroups={statusGroups}
         onSaved={reload}

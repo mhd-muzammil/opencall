@@ -217,6 +217,7 @@ import {
 import { getLatestCompletedReportSession } from "../lib/reportHistorySelection";
 import { applyStatusBuckets } from "../lib/statusBucketsClient";
 import { AcerCallsPasteModal } from "../features/brandCalls/AcerCallsPasteModal";
+import { AcerWhatsappButton } from "../features/acerWhatsapp/AcerWhatsappButton";
 import { AcerCallsManager } from "../features/brandCalls/AcerCallsManager";
 import { ClosedCallsBrandTabs } from "../features/acerClosedCalls/ClosedCallsBrandTabs";
 import {
@@ -5877,6 +5878,17 @@ export default function DashboardPage() {
                               >
                                 + Add Acer calls
                               </button>
+                            ) : null}
+                            {isSuperAdmin && !isSpecialAccess && session ? (
+                              <AcerWhatsappButton
+                                token={session.token}
+                                onCallAdded={(summary) => {
+                                  setBrandNotice(`${summary}. Refreshing the list…`);
+                                  setAcerView("open");
+                                  // The call joins today's report when it is generated; do that now.
+                                  void handleRefreshWorkspace().then(() => setBrandNotice(`${summary}.`));
+                                }}
+                              />
                             ) : null}
                           </div>
                         ) : null}

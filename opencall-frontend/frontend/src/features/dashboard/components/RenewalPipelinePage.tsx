@@ -1,23 +1,52 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import {
+  AlertTriangle,
+  CalendarClock,
+  CheckCircle2,
+  Download,
+  Hourglass,
+  Loader2,
+  Mail,
+  MessageCircle,
+  Phone,
+  RefreshCw,
+  Search,
+  ShieldAlert,
+  Sparkles,
+  UserX,
+  X,
+} from "lucide-react";
+import {
   getRenewalPipeline,
+  renewalQueryString,
   saveRenewalLead,
+  syncRenewalRawData,
   RENEWAL_LEAD_STATUSES,
+  type RenewalContactFilter,
   type RenewalLeadRow,
   type RenewalLeadStatus,
+  type RenewalPipelineResponse,
   type RenewalPipelineSummary,
+  type RenewalQuery,
   type RenewalWindow,
 } from "../../../lib/renewalApiClient";
+import styles from "./RenewalPipelinePage.module.css";
 
 /**
- * AMC / Warranty Renewal Pipeline — the sales side of the warranty data we already collect.
+ * AMC / Warranty Renewal Pipeline — every machine we have serviced for HP, as a sales list.
  *
- * Every lead is DERIVED server-side from `hp_warranty_cache` (serials HP has already been
- * asked about) joined to the most recent call that carried the same serial. This page never
- * triggers an HP lookup, so it adds no load to the warranty worker; the list simply grows as
- * that cache fills. The only thing saved back is the follow-up state of a lead.
+ * The API lists every machine in the HP raw data plus every serial HP's warranty site has
+ * dated, filters / counts / pages it in SQL and sends ONE page (100 rows). This page:
+ *   - shows the last result for the same filters instantly (memory + sessionStorage) and
+ *     refreshes it in the background, so opening the page or switching back to a tab never
+ *     shows a blank table;
+ *   - cancels a superseded request, so typing in search never shows stale results;
+ *   - loads the next page as the bottom of the list scrolls into view.
+ * Nothing here triggers an HP lookup.
  */
+
+const PAGE_SIZE = 100;
 
 const EMPTY_SUMMARY: RenewalPipelineSummary = {
   total: 0,
@@ -25,106 +54,174 @@ const EMPTY_SUMMARY: RenewalPipelineSummary = {
   expiring60: 0,
   expiring90: 0,
   expired: 0,
-  byStatus: {
-    New: 0,
-    Contacted: 0,
-    Quoted: 0,
-    Won: 0,
-    Lost: 0,
-    "Not Interested": 0,
-  },
+  later: 0,
+  pending: 0,
+  readyToPitch: 0,
+  noContact: 0,
+  byStatus: { New: 0, Contacted: 0, Quoted: 0, Won: 0, Lost: 0, "Not Interested": 0 },
 };
 
-const WINDOW_CHIPS: ReadonlyArray<{
+const WINDOW_TABS: ReadonlyArray<{
   key: RenewalWindow;
   label: string;
-  countOf: (summary: RenewalPipelineSummary) => number;
+  countOf: (s: RenewalPipelineSummary) => number;
+  tone?: "danger" | "warn" | "muted";
 }> = [
-  { key: "EXPIRING_30", label: "Next 30 days", countOf: (s) => s.expiring30 },
-  { key: "EXPIRING_60", label: "Next 60 days", countOf: (s) => s.expiring60 },
+  { key: "EXPIRING_30", label: "Next 30 days", countOf: (s) => s.expiring30, tone: "danger" },
+  { key: "EXPIRING_60", label: "Next 60 days", countOf: (s) => s.expiring60, tone: "warn" },
   { key: "EXPIRING_90", label: "Next 90 days", countOf: (s) => s.expiring90 },
-  { key: "EXPIRED", label: "Already expired", countOf: (s) => s.expired },
-  { key: "ALL", label: "All", countOf: (s) => s.total },
+  { key: "EXPIRED", label: "Expired", countOf: (s) => s.expired, tone: "danger" },
+  { key: "LATER", label: "90+ days", countOf: (s) => s.later ?? 0 },
+  { key: "PENDING", label: "Date pending", countOf: (s) => s.pending ?? 0, tone: "muted" },
+  { key: "ALL", label: "All machines", countOf: (s) => s.total },
 ];
 
-const STATUS_COLORS: Record<RenewalLeadStatus, { bg: string; fg: string }> = {
-  New: { bg: "#eef2ff", fg: "#3730a3" },
-  Contacted: { bg: "#e0f2fe", fg: "#075985" },
-  Quoted: { bg: "#fef3c7", fg: "#92400e" },
-  Won: { bg: "#dcfce7", fg: "#166534" },
-  Lost: { bg: "#fee2e2", fg: "#991b1b" },
-  "Not Interested": { bg: "#f3f4f6", fg: "#4b5563" },
+const REGIONS: ReadonlyArray<{ code: string; name: string }> = [
+  { code: "ASPS01461", name: "Chennai" },
+  { code: "ASPS01463", name: "Vellore" },
+  { code: "ASPS01465", name: "Salem" },
+  { code: "ASPS01489", name: "Kanchipuram" },
+  { code: "ASPS01511", name: "Hosur" },
+];
+
+const STATUS_TONE: Record<RenewalLeadStatus, string> = {
+  New: styles.stNew ?? "",
+  Contacted: styles.stContacted ?? "",
+  Quoted: styles.stQuoted ?? "",
+  Won: styles.stWon ?? "",
+  Lost: styles.stLost ?? "",
+  "Not Interested": styles.stIdle ?? "",
 };
 
-/** Colour + wording for the "warranty left" cell. */
-function daysLeftDisplay(daysLeft: number): { text: string; color: string } {
-  if (daysLeft < 0) {
-    const ago = Math.abs(daysLeft);
-    return { text: `Expired ${ago} day${ago === 1 ? "" : "s"} ago`, color: "#b91c1c" };
-  }
-  if (daysLeft === 0) return { text: "Expires today", color: "#b91c1c" };
-  if (daysLeft <= 30) return { text: `${daysLeft} days left`, color: "#b91c1c" };
-  if (daysLeft <= 60) return { text: `${daysLeft} days left`, color: "#b45309" };
-  return { text: `${daysLeft} days left`, color: "#15803d" };
+const nf = new Intl.NumberFormat("en-IN");
+const fmt = (n: number | undefined) => nf.format(n ?? 0);
+
+function titleCase(value: string): string {
+  return value ? value.charAt(0) + value.slice(1).toLowerCase() : "";
 }
+
+function formatDate(iso: string | null | undefined): string {
+  if (!iso) return "";
+  const d = new Date(`${iso.slice(0, 10)}T00:00:00`);
+  if (Number.isNaN(d.getTime())) return iso;
+  return d.toLocaleDateString("en-IN", { day: "2-digit", month: "short", year: "numeric" });
+}
+
+function timeAgo(timestamp: string | null | undefined): string {
+  if (!timestamp) return "never";
+  const t = Date.parse(timestamp.replace(" ", "T"));
+  if (Number.isNaN(t)) return "";
+  const mins = Math.round((Date.now() - t) / 60000);
+  if (mins < 1) return "just now";
+  if (mins < 60) return `${mins} min ago`;
+  const hours = Math.round(mins / 60);
+  if (hours < 24) return `${hours} h ago`;
+  return `${Math.round(hours / 24)} d ago`;
+}
+
+function warrantyCell(row: RenewalLeadRow): { label: string; sub: string; tone: string } {
+  if (row.daysLeft === null || row.daysLeft === undefined || !row.endDate) {
+    switch (row.warrantyState) {
+      case "QUEUED":
+        return { label: "Looking up on HP", sub: "queued", tone: styles.toneInfo ?? "" };
+      case "NOT_FOUND":
+        return { label: "No HP record", sub: "HP has no entitlement", tone: styles.toneMuted ?? "" };
+      default:
+        return { label: "Date pending", sub: "not looked up yet", tone: styles.toneMuted ?? "" };
+    }
+  }
+  const d = row.daysLeft;
+  const end = formatDate(row.endDate);
+  if (d < 0) {
+    const ago = Math.abs(d);
+    return { label: ago === 1 ? "Expired yesterday" : `Expired ${fmt(ago)} days ago`, sub: end, tone: styles.toneDanger ?? "" };
+  }
+  if (d === 0) return { label: "Expires today", sub: end, tone: styles.toneDanger ?? "" };
+  if (d === 1) return { label: "1 day left", sub: end, tone: styles.toneDanger ?? "" };
+  if (d <= 30) return { label: `${d} days left`, sub: end, tone: styles.toneDanger ?? "" };
+  if (d <= 90) return { label: `${d} days left`, sub: end, tone: styles.toneWarn ?? "" };
+  return { label: `${fmt(d)} days left`, sub: end, tone: styles.toneOk ?? "" };
+}
+
+function digitsOnly(phone: string): string {
+  const d = phone.replace(/\D/g, "");
+  return d.length === 10 ? `91${d}` : d;
+}
+
+// ───────────────────────────────────────────────────────────── response cache
+
+const memoryCache = new Map<string, RenewalPipelineResponse>();
+const STORAGE_PREFIX = "opencall.renewal.v2:";
+
+function readCache(key: string): RenewalPipelineResponse | null {
+  const hit = memoryCache.get(key);
+  if (hit) return hit;
+  try {
+    const raw = window.sessionStorage.getItem(STORAGE_PREFIX + key);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as RenewalPipelineResponse;
+    memoryCache.set(key, parsed);
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
+function writeCache(key: string, value: RenewalPipelineResponse): void {
+  memoryCache.set(key, value);
+  if (memoryCache.size > 40) {
+    const oldest = memoryCache.keys().next().value;
+    if (oldest !== undefined) memoryCache.delete(oldest);
+  }
+  try {
+    window.sessionStorage.setItem(STORAGE_PREFIX + key, JSON.stringify(value));
+  } catch {
+    // Storage full or disabled: the memory cache still works.
+  }
+}
+
+function clearCache(): void {
+  memoryCache.clear();
+  try {
+    for (let i = window.sessionStorage.length - 1; i >= 0; i -= 1) {
+      const k = window.sessionStorage.key(i);
+      if (k?.startsWith(STORAGE_PREFIX)) window.sessionStorage.removeItem(k);
+    }
+  } catch {
+    // ignore
+  }
+}
+
+// ───────────────────────────────────────────────────────────── CSV export
 
 function escapeCsv(value: string | number | null | undefined): string {
   const str = String(value ?? "");
-  if (str.includes(",") || str.includes('"') || str.includes("\n")) {
-    return `"${str.replace(/"/g, '""')}"`;
-  }
-  return str;
+  return /[",\n]/.test(str) ? `"${str.replace(/"/g, '""')}"` : str;
 }
 
-/** Same CSV-with-BOM download the report export uses — opens straight into Excel. */
 function downloadLeadsAsCsv(rows: readonly RenewalLeadRow[]): void {
   const header = [
-    "Customer",
-    "Account",
-    "Serial",
-    "Product",
-    "Product Number",
-    "Region",
-    "Warranty Start",
-    "Warranty End",
-    "Days Left",
-    "Contact",
-    "Email",
-    "Last Ticket",
-    "Last Seen",
-    "Status",
-    "Owner",
-    "Remarks",
+    "Customer", "Account", "Phone", "Email", "Contact source", "Serial", "Product",
+    "Product Number", "Segment", "Region", "City", "Pincode", "Warranty Start", "Warranty End",
+    "Days Left", "Warranty State", "Coverage on last call", "HP raw calls", "Latest HP call",
+    "Last Ticket", "Last Seen", "Ready to pitch", "Status", "Owner", "Remarks",
   ];
   const lines = [header.map(escapeCsv).join(",")];
-  for (const row of rows) {
+  for (const r of rows) {
     lines.push(
       [
-        row.customerName,
-        row.accountName,
-        row.serial,
-        row.product,
-        row.productNumber ?? "",
-        row.regionName,
-        row.startDate ?? "",
-        row.endDate,
-        row.daysLeft,
-        row.contact,
-        row.customerMail,
-        row.ticketId,
-        row.lastSeenDate ?? "",
-        row.status,
-        row.owner,
-        row.remarks,
+        r.customerName, r.accountName, r.contact, r.customerMail, r.contactSource ?? "",
+        r.serial, r.product, r.productNumber ?? "", r.segment ?? "", titleCase(r.regionName),
+        r.city ?? "", r.pincode ?? "", r.startDate ?? "", r.endDate ?? "", r.daysLeft ?? "",
+        r.warrantyState ?? "", r.coverageAtLastCall ?? "", r.rawCallCount ?? "",
+        r.latestRawCall ?? "", r.ticketId, r.lastSeenDate ?? "", r.readyToPitch ? "Yes" : "",
+        r.status, r.owner, r.remarks,
       ]
         .map(escapeCsv)
         .join(","),
     );
   }
-
-  const blob = new Blob(["﻿" + lines.join("\r\n")], {
-    type: "text/csv;charset=utf-8;",
-  });
+  const blob = new Blob(["﻿" + lines.join("\r\n")], { type: "text/csv;charset=utf-8;" });
   const url = URL.createObjectURL(blob);
   const link = document.createElement("a");
   link.href = url;
@@ -135,384 +232,549 @@ function downloadLeadsAsCsv(rows: readonly RenewalLeadRow[]): void {
   URL.revokeObjectURL(url);
 }
 
-interface EditState {
-  row: RenewalLeadRow;
-  status: RenewalLeadStatus;
-  owner: string;
-  remarks: string;
+// ───────────────────────────────────────────────────────────── page
+
+interface Filters {
+  window: RenewalWindow;
+  status: RenewalLeadStatus | "ALL";
+  search: string;
+  contact: RenewalContactFilter;
+  segment: string;
+  coverage: string;
+  region: string;
+  readyOnly: boolean;
 }
 
-export function RenewalPipelinePage({ token }: Readonly<{ token: string }>) {
-  const [window_, setWindow] = useState<RenewalWindow>("EXPIRING_90");
-  const [statusFilter, setStatusFilter] = useState<RenewalLeadStatus | "ALL">("ALL");
+const DEFAULT_FILTERS: Filters = {
+  window: "EXPIRING_90",
+  status: "ALL",
+  search: "",
+  contact: "ALL",
+  segment: "",
+  coverage: "",
+  region: "",
+  readyOnly: false,
+};
+
+function toQuery(f: Filters): RenewalQuery {
+  return {
+    window: f.window,
+    status: f.status,
+    search: f.search,
+    contact: f.contact,
+    segment: f.segment,
+    coverage: f.coverage,
+    region: f.region,
+    readyOnly: f.readyOnly,
+    limit: PAGE_SIZE,
+  };
+}
+
+export function RenewalPipelinePage({
+  token,
+  canSync = false,
+}: Readonly<{ token: string; canSync?: boolean }>) {
+  const [filters, setFilters] = useState<Filters>(DEFAULT_FILTERS);
   const [searchInput, setSearchInput] = useState("");
-  const [search, setSearch] = useState("");
+  const [data, setData] = useState<RenewalPipelineResponse | null>(null);
   const [rows, setRows] = useState<RenewalLeadRow[]>([]);
-  const [summary, setSummary] = useState<RenewalPipelineSummary>(EMPTY_SUMMARY);
-  const [available, setAvailable] = useState(true);
   const [loading, setLoading] = useState(false);
-  const [message, setMessage] = useState<string | null>(null);
-  const [edit, setEdit] = useState<EditState | null>(null);
-  const [saving, setSaving] = useState(false);
+  const [loadingMore, setLoadingMore] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [toast, setToast] = useState<string | null>(null);
+  const [selected, setSelected] = useState<RenewalLeadRow | null>(null);
+  const [exporting, setExporting] = useState(false);
+  const [syncing, setSyncing] = useState(false);
+  const abortRef = useRef<AbortController | null>(null);
+  const sentinelRef = useRef<HTMLDivElement | null>(null);
+
+  const queryKey = useMemo(() => renewalQueryString(toQuery(filters)), [filters]);
 
   // Debounce the search box so typing does not fire a request per keystroke.
   useEffect(() => {
-    const timer = setTimeout(() => setSearch(searchInput.trim()), 300);
+    const timer = setTimeout(() => {
+      const next = searchInput.trim();
+      setFilters((f) => (f.search === next ? f : { ...f, search: next }));
+    }, 250);
     return () => clearTimeout(timer);
   }, [searchInput]);
 
-  const load = useCallback(async () => {
-    setLoading(true);
-    try {
-      const res = await getRenewalPipeline(token, {
-        window: window_,
-        status: statusFilter,
-        search,
-      });
-      setRows(res.rows);
-      setSummary(res.summary);
-      setAvailable(res.available);
-      setMessage(null);
-    } catch (error) {
-      setMessage(
-        error instanceof Error ? error.message : "Failed to load the renewal pipeline",
-      );
-    } finally {
-      setLoading(false);
+  const load = useCallback(
+    async (opts: { background?: boolean } = {}) => {
+      abortRef.current?.abort();
+      const controller = new AbortController();
+      abortRef.current = controller;
+      if (!opts.background) setLoading(true);
+      try {
+        const res = await getRenewalPipeline(token, toQuery(filters), controller.signal);
+        if (controller.signal.aborted) return;
+        writeCache(queryKey, res);
+        setData(res);
+        setRows(res.rows);
+        setError(null);
+      } catch (err) {
+        if (controller.signal.aborted) return;
+        setError(err instanceof Error ? err.message : "Could not load the renewal pipeline");
+      } finally {
+        if (!controller.signal.aborted) setLoading(false);
+      }
+    },
+    [token, filters, queryKey],
+  );
+
+  // Show what we already have for these filters at once, then refresh it.
+  useEffect(() => {
+    const cached = readCache(queryKey);
+    if (cached) {
+      setData(cached);
+      setRows(cached.rows);
+      void load({ background: true });
+    } else {
+      void load();
     }
-  }, [token, window_, statusFilter, search]);
+    return () => abortRef.current?.abort();
+  }, [queryKey, load]);
+
+  const matching = data?.matching ?? rows.length;
+  const hasMore = rows.length < matching;
+
+  const loadMore = useCallback(async () => {
+    if (loadingMore || !hasMore) return;
+    setLoadingMore(true);
+    try {
+      const res = await getRenewalPipeline(token, { ...toQuery(filters), offset: rows.length });
+      setRows((current) => {
+        const seen = new Set(current.map((r) => r.serial));
+        return [...current, ...res.rows.filter((r) => !seen.has(r.serial))];
+      });
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Could not load more leads");
+    } finally {
+      setLoadingMore(false);
+    }
+  }, [token, filters, rows.length, hasMore, loadingMore]);
+
+  // Load the next page as the end of the list scrolls into view.
+  useEffect(() => {
+    const el = sentinelRef.current;
+    if (!el || !hasMore) return;
+    const observer = new IntersectionObserver(
+      (entries) => {
+        if (entries.some((e) => e.isIntersecting)) void loadMore();
+      },
+      { rootMargin: "600px 0px" },
+    );
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, [hasMore, loadMore]);
 
   useEffect(() => {
-    void load();
-  }, [load]);
+    if (!toast) return;
+    const t = setTimeout(() => setToast(null), 3500);
+    return () => clearTimeout(t);
+  }, [toast]);
 
-  async function handleSave() {
-    if (!edit) return;
-    setSaving(true);
+  const summary = data?.summary ?? EMPTY_SUMMARY;
+  const facets = data?.facets ?? { segments: [], coverages: [] };
+  const freshness = data?.freshness ?? null;
+  const setFilter = <K extends keyof Filters>(key: K, value: Filters[K]) =>
+    setFilters((f) => ({ ...f, [key]: value }));
+  const filtersActive =
+    filters.status !== "ALL" ||
+    filters.search !== "" ||
+    filters.contact !== "ALL" ||
+    filters.segment !== "" ||
+    filters.coverage !== "" ||
+    filters.region !== "" ||
+    filters.readyOnly;
+
+  async function handleExport() {
+    setExporting(true);
     try {
-      const saved = await saveRenewalLead(token, {
-        serial: edit.row.serial,
-        status: edit.status,
-        owner: edit.owner,
-        remarks: edit.remarks,
-      });
-      // Patch the row in place so the table does not flash while the list reloads.
-      setRows((current) =>
-        current.map((row) =>
-          row.serial === saved.serial
-            ? {
-                ...row,
-                status: saved.status,
-                owner: saved.owner,
-                remarks: saved.remarks,
-                updatedAt: saved.updatedAt,
-              }
-            : row,
-        ),
-      );
-      setEdit(null);
-      setMessage(`Saved ${saved.serial} → ${saved.status}`);
-      void load();
-    } catch (error) {
-      setMessage(error instanceof Error ? error.message : "Failed to save the lead");
+      const res = await getRenewalPipeline(token, { ...toQuery(filters), exportAll: true });
+      downloadLeadsAsCsv(res.rows);
+      setToast(`Exported ${fmt(res.rows.length)} leads`);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Export failed");
     } finally {
-      setSaving(false);
+      setExporting(false);
     }
   }
 
-  const hotCount = useMemo(
-    () => rows.filter((row) => row.daysLeft >= 0 && row.daysLeft <= 30).length,
-    [rows],
-  );
+  async function handleSync() {
+    setSyncing(true);
+    try {
+      const res = await syncRenewalRawData(token);
+      clearCache();
+      await load();
+      setToast(
+        res.index
+          ? `HP raw data ${res.changed ? `loaded (${fmt(res.imported)} calls)` : "is up to date"} · ${fmt(res.index.serials)} machines`
+          : "Another sync is already running",
+      );
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Sync failed");
+    } finally {
+      setSyncing(false);
+    }
+  }
 
-  const cellStyle: React.CSSProperties = {
-    padding: "8px 12px",
-    borderBottom: "1px solid var(--border-color, #eef0f3)",
-    whiteSpace: "nowrap",
-  };
-  const headStyle: React.CSSProperties = {
-    padding: "10px 12px",
-    fontWeight: 700,
-    textAlign: "left",
-    borderBottom: "1px solid var(--border-color, #e5e7eb)",
-    background: "var(--th-bg, #f3f4f6)",
-    whiteSpace: "nowrap",
-  };
-  const chipStyle = (active: boolean): React.CSSProperties => ({
-    padding: "6px 12px",
-    borderRadius: "999px",
-    border: `1px solid ${active ? "#2563eb" : "#d1d5db"}`,
-    background: active ? "#2563eb" : "#ffffff",
-    color: active ? "#ffffff" : "#374151",
-    fontSize: "12px",
-    fontWeight: 600,
-    cursor: "pointer",
-  });
+  function onSaved(updated: RenewalLeadRow) {
+    setRows((current) => current.map((r) => (r.serial === updated.serial ? updated : r)));
+    setSelected(null);
+    setToast(`Saved · ${updated.customerName || updated.serial} → ${updated.status}`);
+    clearCache();
+    void load({ background: true });
+  }
+
+  const kpis = [
+    {
+      key: "soon",
+      icon: <CalendarClock size={18} />,
+      label: "Expiring in 90 days",
+      value: summary.expiring90,
+      note: `${fmt(summary.expiring30)} within 30 days`,
+      tone: styles.kpiWarn,
+      apply: () => setFilters((f) => ({ ...f, window: "EXPIRING_90", readyOnly: false })),
+    },
+    {
+      key: "expired",
+      icon: <ShieldAlert size={18} />,
+      label: "Warranty expired",
+      value: summary.expired,
+      note: "AMC prospects now",
+      tone: styles.kpiDanger,
+      apply: () => setFilters((f) => ({ ...f, window: "EXPIRED", readyOnly: false })),
+    },
+    {
+      key: "ready",
+      icon: <Sparkles size={18} />,
+      label: "Ready to pitch",
+      value: summary.readyToPitch ?? 0,
+      note: "expired or out of warranty",
+      tone: styles.kpiAccent,
+      apply: () => setFilters((f) => ({ ...f, window: "ALL", readyOnly: true })),
+    },
+    {
+      key: "pending",
+      icon: <Hourglass size={18} />,
+      label: "Warranty date pending",
+      value: summary.pending ?? 0,
+      note: "fills in as HP lookups run",
+      tone: styles.kpiMuted,
+      apply: () => setFilters((f) => ({ ...f, window: "PENDING", readyOnly: false })),
+    },
+    {
+      key: "nocontact",
+      icon: <UserX size={18} />,
+      label: "No contact",
+      value: summary.noContact ?? 0,
+      note: "add a phone on the lead",
+      tone: styles.kpiMuted,
+      apply: () => setFilters((f) => ({ ...f, window: "ALL", contact: "NONE" })),
+    },
+    {
+      key: "won",
+      icon: <CheckCircle2 size={18} />,
+      label: "Won",
+      value: summary.byStatus.Won,
+      note: `${fmt(summary.byStatus.Quoted)} quoted · ${fmt(summary.byStatus.Contacted)} contacted`,
+      tone: styles.kpiOk,
+      apply: () => setFilters((f) => ({ ...f, window: "ALL", status: "Won" })),
+    },
+  ];
+
+  const firstLoad = loading && !data;
 
   return (
-    // `.panel` is a CSS grid whose items default to `min-width: auto`, so without an
-    // explicit `minWidth: 0` this section refuses to shrink below the table's intrinsic
-    // width — the panel widens instead and the WHOLE PAGE scrolls sideways (taking the
-    // top bar with it) rather than the table's own scroll container.
-    <section style={{ padding: "8px 4px", minWidth: 0, maxWidth: "100%" }}>
-      <div
-        style={{
-          display: "flex",
-          justifyContent: "space-between",
-          alignItems: "center",
-          flexWrap: "wrap",
-          gap: "12px",
-          marginBottom: "16px",
-          minWidth: 0,
-        }}
-      >
+    <section className={styles.page}>
+      <header className={styles.header}>
         <div>
-          <h2 style={{ margin: 0, fontSize: "18px", fontWeight: 700 }}>
-            Renewal Pipeline
-          </h2>
-          <p style={{ margin: "2px 0 0 0", fontSize: "12px", color: "#6b7280" }}>
-            Customers whose HP warranty is ending — AMC renewal leads built from warranty
-            data we have already looked up. No new HP lookups are triggered here.
+          <h2 className={styles.title}>Renewal Pipeline</h2>
+          <p className={styles.subtitle}>
+            {fmt(summary.total)} machines from HP raw data and warranty lookups — sorted by
+            what needs a call first.
           </p>
         </div>
-        <button
-          type="button"
-          onClick={() => downloadLeadsAsCsv(rows)}
-          disabled={rows.length === 0}
-          style={{
-            padding: "8px 14px",
-            minHeight: "36px",
-            borderRadius: "8px",
-            border: "1px solid #d1d5db",
-            background: rows.length === 0 ? "#f3f4f6" : "#ffffff",
-            color: rows.length === 0 ? "#9ca3af" : "#374151",
-            cursor: rows.length === 0 ? "not-allowed" : "pointer",
-            fontSize: "13px",
-            fontWeight: 600,
-          }}
-        >
-          Export ({rows.length})
-        </button>
-      </div>
+        <div className={styles.headerActions}>
+          {freshness ? (
+            <span
+              className={styles.freshness}
+              title={freshness.lastError ? `Last sync error: ${freshness.lastError}` : undefined}
+            >
+              {freshness.lastError ? <AlertTriangle size={14} /> : <span className={styles.liveDot} />}
+              HP raw data · {fmt(freshness.rawCalls)} calls · checked {timeAgo(freshness.rawSyncedAt)}
+            </span>
+          ) : null}
+          {canSync ? (
+            <button type="button" className={styles.ghostButton} onClick={() => void handleSync()} disabled={syncing}>
+              <RefreshCw size={15} className={syncing ? styles.spin : undefined} />
+              {syncing ? "Syncing…" : "Sync now"}
+            </button>
+          ) : null}
+          <button
+            type="button"
+            className={styles.primaryButton}
+            onClick={() => void handleExport()}
+            disabled={exporting || matching === 0}
+          >
+            {exporting ? <Loader2 size={15} className={styles.spin} /> : <Download size={15} />}
+            Export {fmt(matching)}
+          </button>
+        </div>
+      </header>
 
-      {!available ? (
-        <div
-          style={{
-            padding: "16px",
-            borderRadius: "8px",
-            background: "#fffbeb",
-            border: "1px solid #fcd34d",
-            fontSize: "13px",
-            color: "#92400e",
-          }}
-        >
-          The renewal pipeline is not set up yet. Run <code>pnpm migrate:renewal-leads</code>{" "}
-          on the API, and make sure the HP warranty subsystem has been migrated — leads are
-          built from warranty lookups that have already been cached.
+      {data && !data.available ? (
+        <div className={styles.notice}>
+          The renewal pipeline is not set up on this server yet — its database migration has
+          not run.
         </div>
       ) : null}
 
-      {/* Window chips — counts are for everything visible to this user, so they stay
-          stable while the table below is narrowed. */}
-      <div style={{ display: "flex", gap: "8px", flexWrap: "wrap", marginBottom: "10px" }}>
-        {WINDOW_CHIPS.map((chip) => (
-          <button
-            key={chip.key}
-            type="button"
-            onClick={() => setWindow(chip.key)}
-            style={chipStyle(window_ === chip.key)}
-          >
-            {chip.label} · {chip.countOf(summary)}
+      <div className={styles.kpis}>
+        {kpis.map((k) => (
+          <button key={k.key} type="button" className={`${styles.kpi} ${k.tone ?? ""}`} onClick={k.apply}>
+            <span className={styles.kpiIcon}>{k.icon}</span>
+            <span className={styles.kpiLabel}>{k.label}</span>
+            <span className={styles.kpiValue}>{firstLoad ? <span className={styles.skelNum} /> : fmt(k.value)}</span>
+            <span className={styles.kpiNote}>{k.note}</span>
           </button>
         ))}
       </div>
 
-      {/* Follow-up status chips. */}
-      <div
-        style={{
-          display: "flex",
-          gap: "8px",
-          flexWrap: "wrap",
-          marginBottom: "12px",
-          alignItems: "center",
-        }}
-      >
-        <button
-          type="button"
-          onClick={() => setStatusFilter("ALL")}
-          style={chipStyle(statusFilter === "ALL")}
-        >
-          All statuses
-        </button>
-        {RENEWAL_LEAD_STATUSES.map((status) => (
+      <nav className={styles.tabs} aria-label="Warranty window">
+        {WINDOW_TABS.map((tab) => (
           <button
-            key={status}
+            key={tab.key}
             type="button"
-            onClick={() => setStatusFilter(status)}
-            style={chipStyle(statusFilter === status)}
+            className={`${styles.tab} ${filters.window === tab.key ? styles.tabActive : ""}`}
+            onClick={() => setFilter("window", tab.key)}
           >
-            {status} · {summary.byStatus[status]}
+            {tab.label}
+            <span className={`${styles.tabCount} ${tab.tone ? styles[`count_${tab.tone}`] ?? "" : ""}`}>
+              {fmt(tab.countOf(summary))}
+            </span>
           </button>
         ))}
-        <input
-          type="search"
-          value={searchInput}
-          onChange={(event) => setSearchInput(event.target.value)}
-          placeholder="Search customer, serial, contact…"
-          style={{
-            marginLeft: "auto",
-            padding: "7px 12px",
-            borderRadius: "8px",
-            border: "1px solid #d1d5db",
-            fontSize: "13px",
-            minWidth: "240px",
-          }}
-        />
+      </nav>
+
+      <div className={styles.filters}>
+        <label className={styles.searchBox}>
+          <Search size={15} />
+          <input
+            type="search"
+            value={searchInput}
+            onChange={(e) => setSearchInput(e.target.value)}
+            placeholder="Search customer, phone, serial, product, ticket, pincode…"
+          />
+        </label>
+        <select
+          className={styles.select}
+          value={filters.status}
+          onChange={(e) => setFilter("status", e.target.value as Filters["status"])}
+          aria-label="Follow-up status"
+        >
+          <option value="ALL">All statuses</option>
+          {RENEWAL_LEAD_STATUSES.map((s) => (
+            <option key={s} value={s}>
+              {s} ({fmt(summary.byStatus[s])})
+            </option>
+          ))}
+        </select>
+        <select
+          className={styles.select}
+          value={filters.region}
+          onChange={(e) => setFilter("region", e.target.value)}
+          aria-label="Region"
+        >
+          <option value="">All regions</option>
+          {REGIONS.map((r) => (
+            <option key={r.code} value={r.code}>
+              {r.name}
+            </option>
+          ))}
+        </select>
+        {facets.segments.length > 0 ? (
+          <select
+            className={styles.select}
+            value={filters.segment}
+            onChange={(e) => setFilter("segment", e.target.value)}
+            aria-label="Segment"
+          >
+            <option value="">All segments</option>
+            {facets.segments.map((s) => (
+              <option key={s} value={s}>
+                {s}
+              </option>
+            ))}
+          </select>
+        ) : null}
+        {facets.coverages.length > 0 ? (
+          <select
+            className={styles.select}
+            value={filters.coverage}
+            onChange={(e) => setFilter("coverage", e.target.value)}
+            aria-label="Coverage on last call"
+          >
+            <option value="">Any coverage</option>
+            {facets.coverages.map((c) => (
+              <option key={c} value={c}>
+                {c}
+              </option>
+            ))}
+          </select>
+        ) : null}
+        <div className={styles.segmented} role="group" aria-label="Contact">
+          {(["ALL", "HAS", "NONE"] as const).map((c) => (
+            <button
+              key={c}
+              type="button"
+              className={filters.contact === c ? styles.segActive : undefined}
+              onClick={() => setFilter("contact", c)}
+            >
+              {c === "ALL" ? "Any contact" : c === "HAS" ? "Has contact" : "No contact"}
+            </button>
+          ))}
+        </div>
+        <button
+          type="button"
+          className={`${styles.toggle} ${filters.readyOnly ? styles.toggleOn : ""}`}
+          onClick={() => setFilter("readyOnly", !filters.readyOnly)}
+        >
+          <Sparkles size={14} /> Ready to pitch
+        </button>
+        {filtersActive ? (
+          <button
+            type="button"
+            className={styles.linkButton}
+            onClick={() => {
+              setSearchInput("");
+              setFilters((f) => ({ ...DEFAULT_FILTERS, window: f.window }));
+            }}
+          >
+            Clear filters
+          </button>
+        ) : null}
       </div>
 
-      {message ? (
-        <div
-          style={{
-            marginBottom: "12px",
-            padding: "10px 12px",
-            borderRadius: "8px",
-            background: "#f0f9ff",
-            border: "1px solid #bae6fd",
-            fontSize: "13px",
-            color: "#075985",
-          }}
-        >
-          {message}
+      {error ? (
+        <div className={styles.error}>
+          <AlertTriangle size={15} /> {error}
+          <button type="button" className={styles.linkButton} onClick={() => void load()}>
+            Retry
+          </button>
         </div>
       ) : null}
 
-      {hotCount > 0 ? (
-        <div style={{ marginBottom: "10px", fontSize: "12px", color: "#b91c1c", fontWeight: 600 }}>
-          {hotCount} lead{hotCount === 1 ? "" : "s"} expiring within 30 days — contact these
-          first.
-        </div>
-      ) : null}
+      <div className={styles.resultBar}>
+        <span>
+          {firstLoad ? "Loading…" : `${fmt(matching)} lead${matching === 1 ? "" : "s"}`}
+          {!firstLoad && rows.length < matching ? ` · showing ${fmt(rows.length)}` : ""}
+        </span>
+        {loading && data ? (
+          <span className={styles.updating}>
+            <Loader2 size={13} className={styles.spin} /> updating
+          </span>
+        ) : null}
+      </div>
 
-      {/* The ONLY thing allowed to scroll sideways. `minWidth: 0` keeps this container
-          shrinkable so the overflow happens here and never at page level. */}
-      <div
-        style={{
-          overflowX: "auto",
-          border: "1px solid #e5e7eb",
-          borderRadius: "10px",
-          minWidth: 0,
-          maxWidth: "100%",
-        }}
-      >
-        <table style={{ width: "100%", borderCollapse: "collapse", fontSize: "13px" }}>
+      <div className={`${styles.tableWrap} ${loading && data ? styles.dimmed : ""}`}>
+        <table className={styles.table}>
           <thead>
             <tr>
-              <th style={headStyle}>Customer</th>
-              <th style={headStyle}>Serial</th>
-              <th style={headStyle}>Product</th>
-              <th style={headStyle}>Region</th>
-              <th style={headStyle}>Warranty start</th>
-              <th style={headStyle}>Warranty end</th>
-              <th style={headStyle}>Warranty left</th>
-              <th style={headStyle}>Contact</th>
-              <th style={headStyle}>Status</th>
-              <th style={headStyle}>Owner</th>
-              <th style={headStyle}>Last seen</th>
-              <th style={headStyle} />
+              <th>Customer</th>
+              <th>Machine</th>
+              <th>Warranty</th>
+              <th>Last HP call</th>
+              <th>Contact</th>
+              <th>Follow-up</th>
+              <th aria-label="Actions" />
             </tr>
           </thead>
           <tbody>
-            {loading && rows.length === 0 ? (
+            {firstLoad
+              ? Array.from({ length: 8 }, (_, i) => (
+                  <tr key={`sk${i}`} className={styles.skelRow}>
+                    {Array.from({ length: 7 }, (__, j) => (
+                      <td key={j}>
+                        <span className={styles.skel} />
+                      </td>
+                    ))}
+                  </tr>
+                ))
+              : null}
+            {!firstLoad && rows.length === 0 ? (
               <tr>
-                <td style={{ ...cellStyle, textAlign: "center" }} colSpan={12}>
-                  Loading…
-                </td>
-              </tr>
-            ) : null}
-            {!loading && rows.length === 0 ? (
-              <tr>
-                <td
-                  style={{ ...cellStyle, textAlign: "center", color: "#6b7280" }}
-                  colSpan={12}
-                >
-                  {available
-                    ? "No renewal leads in this window yet. The list fills as the warranty worker caches more serials."
-                    : "Renewal pipeline not set up."}
+                <td colSpan={7} className={styles.empty}>
+                  {data?.available === false
+                    ? "Renewal pipeline not set up."
+                    : filtersActive
+                      ? "No leads match these filters."
+                      : "No leads in this window."}
                 </td>
               </tr>
             ) : null}
             {rows.map((row) => {
-              const left = daysLeftDisplay(row.daysLeft);
-              const statusColor = STATUS_COLORS[row.status];
+              const w = warrantyCell(row);
+              const place = [row.city, row.pincode].filter(Boolean).join(" · ");
               return (
-                <tr key={row.serial}>
-                  <td style={cellStyle}>
-                    <div style={{ fontWeight: 600 }}>{row.customerName || "-"}</div>
-                    {row.accountName && row.accountName !== row.customerName ? (
-                      <div style={{ fontSize: "11px", color: "#6b7280" }}>
-                        {row.accountName}
-                      </div>
+                <tr key={row.serial} className={styles.row} onClick={() => setSelected(row)}>
+                  <td>
+                    <div className={styles.primary}>
+                      {row.customerName || <span className={styles.unknown}>Customer not known</span>}
+                    </div>
+                    <div className={styles.secondary}>
+                      {row.accountName && row.accountName !== row.customerName ? `${row.accountName} · ` : ""}
+                      {titleCase(row.regionName) || "No region"}
+                      {place ? ` · ${place}` : ""}
+                    </div>
+                  </td>
+                  <td>
+                    <div className={styles.primary}>{row.product || "Unknown product"}</div>
+                    <div className={styles.secondary}>
+                      <span className={styles.mono}>{row.serial}</span>
+                      {row.segment ? <span className={styles.chip}>{row.segment}</span> : null}
+                    </div>
+                  </td>
+                  <td>
+                    <div className={`${styles.warranty} ${w.tone}`}>{w.label}</div>
+                    <div className={styles.secondary}>{w.sub}</div>
+                  </td>
+                  <td>
+                    <div>{formatDate(row.latestRawCall ?? row.lastSeenDate) || "—"}</div>
+                    <div className={styles.secondary}>
+                      {row.coverageAtLastCall && row.coverageAtLastCall !== "Unknown" ? row.coverageAtLastCall : ""}
+                      {(row.rawCallCount ?? 0) > 1 ? ` · ${row.rawCallCount} calls` : ""}
+                    </div>
+                  </td>
+                  <td>
+                    {row.hasContact === false || (!row.contact && !row.customerMail) ? (
+                      <span className={styles.noContact}>
+                        <UserX size={13} /> No contact
+                      </span>
+                    ) : (
+                      <>
+                        <div className={styles.primary}>{row.contact || "—"}</div>
+                        <div className={styles.secondary}>{row.customerMail}</div>
+                      </>
+                    )}
+                  </td>
+                  <td>
+                    <span className={`${styles.status} ${STATUS_TONE[row.status]}`}>{row.status}</span>
+                    {row.owner ? <div className={styles.secondary}>{row.owner}</div> : null}
+                  </td>
+                  <td className={styles.actionCell}>
+                    {row.readyToPitch ? (
+                      <span className={styles.pitch} title="Expired, or out of warranty on HP's last call">
+                        <Sparkles size={12} /> Pitch
+                      </span>
                     ) : null}
-                  </td>
-                  <td style={{ ...cellStyle, fontFamily: "monospace" }}>{row.serial}</td>
-                  <td style={cellStyle}>{row.product || "-"}</td>
-                  <td style={cellStyle}>{row.regionName || "-"}</td>
-                  <td style={cellStyle}>{row.startDate ?? "-"}</td>
-                  <td style={cellStyle}>{row.endDate}</td>
-                  <td style={{ ...cellStyle, color: left.color, fontWeight: 600 }}>
-                    {left.text}
-                  </td>
-                  <td style={cellStyle}>
-                    <div>{row.contact || "-"}</div>
-                    {row.customerMail ? (
-                      <div style={{ fontSize: "11px", color: "#6b7280" }}>
-                        {row.customerMail}
-                      </div>
-                    ) : null}
-                  </td>
-                  <td style={cellStyle}>
-                    <span
-                      style={{
-                        padding: "3px 10px",
-                        borderRadius: "999px",
-                        background: statusColor.bg,
-                        color: statusColor.fg,
-                        fontSize: "11px",
-                        fontWeight: 700,
-                      }}
-                    >
-                      {row.status}
-                    </span>
-                  </td>
-                  <td style={cellStyle}>{row.owner || "-"}</td>
-                  <td style={cellStyle}>
-                    <div>{row.lastSeenDate ?? "-"}</div>
-                    {row.ticketId ? (
-                      <div style={{ fontSize: "11px", color: "#6b7280" }}>{row.ticketId}</div>
-                    ) : null}
-                  </td>
-                  <td style={cellStyle}>
                     <button
                       type="button"
-                      onClick={() =>
-                        setEdit({
-                          row,
-                          status: row.status,
-                          owner: row.owner,
-                          remarks: row.remarks,
-                        })
-                      }
-                      style={{
-                        padding: "4px 12px",
-                        minHeight: "28px",
-                        borderRadius: "6px",
-                        border: "1px solid #d1d5db",
-                        background: "#ffffff",
-                        color: "#374151",
-                        cursor: "pointer",
-                        fontSize: "12px",
-                        fontWeight: 600,
-                        whiteSpace: "nowrap",
+                      className={styles.rowButton}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        setSelected(row);
                       }}
                     >
                       Follow up
@@ -523,158 +785,245 @@ export function RenewalPipelinePage({ token }: Readonly<{ token: string }>) {
             })}
           </tbody>
         </table>
+        <div ref={sentinelRef} className={styles.sentinel}>
+          {hasMore ? (
+            <button type="button" className={styles.ghostButton} onClick={() => void loadMore()} disabled={loadingMore}>
+              {loadingMore ? <Loader2 size={14} className={styles.spin} /> : null}
+              {loadingMore ? "Loading…" : `Load more (${fmt(matching - rows.length)} left)`}
+            </button>
+          ) : rows.length > 0 ? (
+            <span className={styles.secondary}>End of list</span>
+          ) : null}
+        </div>
       </div>
 
-      {/* Portalled to <body>: `.panel` sets `backdrop-filter`, which makes it a containing
-          block for fixed-position descendants — an inline modal would be positioned against
-          the panel instead of the viewport. Same approach as QuotationsPage. */}
-      {edit
-        ? createPortal(
-        <div
-          role="dialog"
-          aria-modal="true"
-          aria-label="Update renewal lead"
-          style={{
-            position: "fixed",
-            inset: 0,
-            background: "rgba(15, 23, 42, 0.45)",
-            display: "flex",
-            alignItems: "center",
-            justifyContent: "center",
-            zIndex: 1000,
-            padding: "16px",
-          }}
-          onClick={() => {
-            if (!saving) setEdit(null);
-          }}
-        >
-          <div
-            onClick={(event) => event.stopPropagation()}
-            style={{
-              background: "#ffffff",
-              borderRadius: "12px",
-              padding: "20px",
-              width: "min(520px, 100%)",
-              maxHeight: "90vh",
-              overflowY: "auto",
-              boxShadow: "0 20px 40px rgba(15, 23, 42, 0.25)",
-            }}
-          >
-            <h3 style={{ margin: "0 0 4px 0", fontSize: "16px", fontWeight: 700 }}>
-              {edit.row.customerName || edit.row.serial}
-            </h3>
-            <p style={{ margin: "0 0 16px 0", fontSize: "12px", color: "#6b7280" }}>
-              {edit.row.serial} · {edit.row.product || "Unknown product"} · warranty ends{" "}
-              {edit.row.endDate} ({daysLeftDisplay(edit.row.daysLeft).text})
-            </p>
+      {selected ? (
+        <LeadDrawer token={token} row={selected} onClose={() => setSelected(null)} onSaved={onSaved} />
+      ) : null}
 
-            <label
-              style={{ display: "block", fontSize: "12px", fontWeight: 600, marginBottom: "4px" }}
-            >
-              Status
-            </label>
-            <select
-              value={edit.status}
-              onChange={(event) =>
-                setEdit({ ...edit, status: event.target.value as RenewalLeadStatus })
-              }
-              style={{
-                width: "100%",
-                padding: "8px 10px",
-                borderRadius: "8px",
-                border: "1px solid #d1d5db",
-                fontSize: "13px",
-                marginBottom: "12px",
-              }}
-            >
-              {RENEWAL_LEAD_STATUSES.map((status) => (
-                <option key={status} value={status}>
-                  {status}
-                </option>
-              ))}
-            </select>
+      {toast ? <div className={styles.toast}>{toast}</div> : null}
+    </section>
+  );
+}
 
-            <label
-              style={{ display: "block", fontSize: "12px", fontWeight: 600, marginBottom: "4px" }}
-            >
-              Owner (who is following this up)
-            </label>
-            <input
-              value={edit.owner}
-              onChange={(event) => setEdit({ ...edit, owner: event.target.value })}
-              placeholder="Name"
-              style={{
-                width: "100%",
-                padding: "8px 10px",
-                borderRadius: "8px",
-                border: "1px solid #d1d5db",
-                fontSize: "13px",
-                marginBottom: "12px",
-              }}
-            />
+// ───────────────────────────────────────────────────────────── follow-up drawer
 
-            <label
-              style={{ display: "block", fontSize: "12px", fontWeight: 600, marginBottom: "4px" }}
-            >
-              Remarks
-            </label>
-            <textarea
-              value={edit.remarks}
-              onChange={(event) => setEdit({ ...edit, remarks: event.target.value })}
-              rows={4}
-              placeholder="What happened on the last call?"
-              style={{
-                width: "100%",
-                padding: "8px 10px",
-                borderRadius: "8px",
-                border: "1px solid #d1d5db",
-                fontSize: "13px",
-                marginBottom: "16px",
-                resize: "vertical",
-              }}
-            />
+function LeadDrawer({
+  token,
+  row,
+  onClose,
+  onSaved,
+}: Readonly<{
+  token: string;
+  row: RenewalLeadRow;
+  onClose: () => void;
+  onSaved: (row: RenewalLeadRow) => void;
+}>) {
+  const [status, setStatus] = useState<RenewalLeadStatus>(row.status);
+  const [owner, setOwner] = useState(row.owner);
+  const [remarks, setRemarks] = useState(row.remarks);
+  const [contactName, setContactName] = useState(row.contactName ?? "");
+  const [contactPhone, setContactPhone] = useState(row.contactPhone ?? "");
+  const [contactEmail, setContactEmail] = useState(row.contactEmail ?? "");
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState<string | null>(null);
 
-            <div style={{ display: "flex", justifyContent: "flex-end", gap: "8px" }}>
-              <button
-                type="button"
-                onClick={() => setEdit(null)}
-                disabled={saving}
-                style={{
-                  padding: "8px 16px",
-                  borderRadius: "8px",
-                  border: "1px solid #d1d5db",
-                  background: "#ffffff",
-                  color: "#374151",
-                  cursor: saving ? "not-allowed" : "pointer",
-                  fontSize: "13px",
-                  fontWeight: 600,
-                }}
-              >
-                Cancel
-              </button>
-              <button
-                type="button"
-                onClick={() => void handleSave()}
-                disabled={saving}
-                style={{
-                  padding: "8px 16px",
-                  borderRadius: "8px",
-                  border: "1px solid #2563eb",
-                  background: saving ? "#93c5fd" : "#2563eb",
-                  color: "#ffffff",
-                  cursor: saving ? "not-allowed" : "pointer",
-                  fontSize: "13px",
-                  fontWeight: 600,
-                }}
-              >
-                {saving ? "Saving…" : "Save"}
-              </button>
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape" && !saving) onClose();
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [onClose, saving]);
+
+  const phone = contactPhone || row.contact;
+  const email = contactEmail || row.customerMail;
+  const w = warrantyCell(row);
+
+  async function save() {
+    setSaving(true);
+    setError(null);
+    try {
+      const saved = await saveRenewalLead(token, {
+        serial: row.serial,
+        status,
+        owner,
+        remarks,
+        contactName,
+        contactPhone,
+        contactEmail,
+      });
+      const manual = Boolean(saved.contactPhone || saved.contactEmail);
+      onSaved({
+        ...row,
+        status: saved.status,
+        owner: saved.owner,
+        remarks: saved.remarks,
+        updatedAt: saved.updatedAt,
+        contactName: saved.contactName ?? "",
+        contactPhone: saved.contactPhone ?? "",
+        contactEmail: saved.contactEmail ?? "",
+        customerName: saved.contactName || row.customerName,
+        contact: saved.contactPhone || row.contact,
+        customerMail: saved.contactEmail || row.customerMail,
+        hasContact: manual || Boolean(row.contact || row.customerMail),
+        contactSource: manual ? "MANUAL" : row.contactSource ?? "",
+      });
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Could not save the lead");
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  const facts: Array<[string, string]> = [
+    ["Serial", row.serial],
+    ["Product", [row.product, row.productNumber].filter(Boolean).join(" · ")],
+    ["Segment", row.segment ?? ""],
+    ["Region", titleCase(row.regionName)],
+    ["Place", [row.city, row.pincode].filter(Boolean).join(" · ")],
+    ["Warranty", row.endDate ? `${formatDate(row.startDate)} → ${formatDate(row.endDate)}` : w.label],
+    ["Coverage on last HP call", row.coverageAtLastCall ?? ""],
+    ["HP raw-data calls", row.rawCallCount ? `${row.rawCallCount} (latest ${formatDate(row.latestRawCall)})` : ""],
+    ["Last ticket", [row.ticketId, formatDate(row.lastSeenDate)].filter(Boolean).join(" · ")],
+    [
+      "Contact from",
+      row.contactSource === "CALL"
+        ? "OpenCall report"
+        : row.contactSource === "FIELDEZ"
+          ? "FieldEZ"
+          : row.contactSource === "MANUAL"
+            ? "Typed in by the team"
+            : "",
+    ],
+  ];
+
+  return createPortal(
+    <div className={styles.overlay} onClick={() => !saving && onClose()}>
+      <aside
+        className={styles.drawer}
+        role="dialog"
+        aria-modal="true"
+        aria-label="Renewal lead"
+        onClick={(e) => e.stopPropagation()}
+      >
+        <div className={styles.drawerHead}>
+          <div>
+            <div className={styles.drawerTitle}>{row.customerName || "Customer not known"}</div>
+            <div className={styles.secondary}>
+              {row.product || "Unknown product"} · <span className={`${w.tone}`}>{w.label}</span>
             </div>
           </div>
-        </div>,
-            document.body,
-          )
-        : null}
-    </section>
+          <button type="button" className={styles.iconButton} onClick={onClose} aria-label="Close">
+            <X size={18} />
+          </button>
+        </div>
+
+        <div className={styles.quickActions}>
+          {phone ? (
+            <>
+              <a className={styles.ghostButton} href={`tel:${phone.replace(/\s/g, "")}`}>
+                <Phone size={14} /> Call {phone}
+              </a>
+              <a
+                className={styles.ghostButton}
+                href={`https://wa.me/${digitsOnly(phone)}`}
+                target="_blank"
+                rel="noreferrer"
+              >
+                <MessageCircle size={14} /> WhatsApp
+              </a>
+            </>
+          ) : (
+            <span className={styles.noContact}>
+              <UserX size={13} /> No phone yet — add one below
+            </span>
+          )}
+          {email ? (
+            <a className={styles.ghostButton} href={`mailto:${email}`}>
+              <Mail size={14} /> Email
+            </a>
+          ) : null}
+        </div>
+
+        <dl className={styles.facts}>
+          {facts
+            .filter(([, v]) => v)
+            .map(([k, v]) => (
+              <div key={k}>
+                <dt>{k}</dt>
+                <dd>{v}</dd>
+              </div>
+            ))}
+        </dl>
+
+        <div className={styles.formSection}>
+          <div className={styles.formLabel}>Follow-up status</div>
+          <div className={styles.statusPicker}>
+            {RENEWAL_LEAD_STATUSES.map((s) => (
+              <button
+                key={s}
+                type="button"
+                className={`${styles.status} ${STATUS_TONE[s]} ${status === s ? styles.statusPicked : styles.statusDim}`}
+                onClick={() => setStatus(s)}
+              >
+                {s}
+              </button>
+            ))}
+          </div>
+
+          <label className={styles.field}>
+            <span>Owner (who is following this up)</span>
+            <input value={owner} onChange={(e) => setOwner(e.target.value)} placeholder="Name" maxLength={200} />
+          </label>
+          <label className={styles.field}>
+            <span>Remarks</span>
+            <textarea
+              value={remarks}
+              onChange={(e) => setRemarks(e.target.value)}
+              rows={3}
+              placeholder="What happened on the last call?"
+              maxLength={2000}
+            />
+          </label>
+
+          <div className={styles.formLabel}>Contact (optional — shown in place of the known one)</div>
+          <div className={styles.fieldRow}>
+            <label className={styles.field}>
+              <span>Name</span>
+              <input value={contactName} onChange={(e) => setContactName(e.target.value)} placeholder={row.customerName || "Customer name"} maxLength={200} />
+            </label>
+            <label className={styles.field}>
+              <span>Phone</span>
+              <input value={contactPhone} onChange={(e) => setContactPhone(e.target.value)} placeholder={row.contact || "Mobile number"} inputMode="tel" maxLength={40} />
+            </label>
+          </div>
+          <label className={styles.field}>
+            <span>Email</span>
+            <input value={contactEmail} onChange={(e) => setContactEmail(e.target.value)} placeholder={row.customerMail || "name@example.com"} type="email" maxLength={200} />
+          </label>
+
+          {error ? (
+            <div className={styles.error}>
+              <AlertTriangle size={14} /> {error}
+            </div>
+          ) : null}
+        </div>
+
+        <div className={styles.drawerFoot}>
+          {row.updatedAt ? <span className={styles.secondary}>Last saved {timeAgo(row.updatedAt)}</span> : <span />}
+          <div className={styles.footButtons}>
+            <button type="button" className={styles.ghostButton} onClick={onClose} disabled={saving}>
+              Cancel
+            </button>
+            <button type="button" className={styles.primaryButton} onClick={() => void save()} disabled={saving}>
+              {saving ? <Loader2 size={14} className={styles.spin} /> : null}
+              {saving ? "Saving…" : "Save"}
+            </button>
+          </div>
+        </div>
+      </aside>
+    </div>,
+    document.body,
   );
 }

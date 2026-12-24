@@ -5336,7 +5336,10 @@ export default function DashboardPage() {
 
               {workspaceView === "renewal-pipeline" ? (
                 <section className="panel reportPanel" style={{ minWidth: 0 }}>
-                  <RenewalPipelinePage token={session.token} />
+                  <RenewalPipelinePage
+                    token={session.token}
+                    canSync={!isSpecialAccess && session.user.role === "SUPER_ADMIN"}
+                  />
                 </section>
               ) : null}
 
